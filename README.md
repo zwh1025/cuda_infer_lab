@@ -1,242 +1,163 @@
-# cuda-infer-lab：单卡 PD 分离推理实验
+# cuda-infer-lab
 
-在单张 RTX 3050（8 GB）上复现并自研 LLM 推理的 Prefill / Decode（PD）分离机制，量化 TTFT、ITL、goodput 等指标，最终在云端 4×RTX 4090 上完成多卡验证。
+> 双 RTX 4090 D 上的 LLM 推理 Prefill/Decode（PD）分离、KV Cache 跨卡交接与流式延迟研究。
+>
+> **定位**：研究/工程原型（research prototype），不是生产级推理框架。范围、样本限制和负面结果均在 [FINAL-REPORT.md](docs/FINAL-REPORT.md) 中如实记录。
 
-- 目标岗位：AI Infra / 大模型推理优化（vLLM、SGLang 方向）
-- 参考项目：4×RTX 4090 + vLLM 多卡 PD 分离推理优化（当前先用 2×4090 跑 1P1D）
-- 硬件约束：本地只有 1 张 RTX 3050，多卡部分需在云端补齐
-- 当前状态：W1–W7 已完成（W2/W3/W5 报告在 `reports/` 下；W6–W7 算子项目在
-  `../cuda-ops-lab/`），下一步 W8 云端验证（先 2×4090 1P1D，再 4×4090）
+## 1. 项目解决什么问题
 
-## 1. 项目要解决的问题
+LLM 推理的 Prefill 是 compute-bound，Decode 是 memory-bound。二者共卡时，长 Prefill 会打断 Decode，造成相邻 token 间隔（ITL）尖峰。把 Prefill 与 Decode 拆到不同 GPU/实例（PD 分离）后，KV Cache 必须从 P 搬到 D；本项目研究：
 
-1. **Prefill 阻塞 Decode**：长 prompt 的 prefill 抢占计算资源，导致 decode 阶段 ITL 尾延迟（p99）出现尖峰。
-2. **KV 交接开销**：PD 分离后，KV cache 需要从 prefill 实例转移到 decode 实例。RTX 4090/3050 均无 P2P，KV 需经主机内存中转，中转延迟和带宽直接决定分离方案是否划算。
-3. **前缀复用**：多请求共享 system prompt 时，重复 prefill 浪费算力与显存，需要用前缀缓存（prefix caching）消除。
-4. **P/D 配比**：分离后 prefill 与 decode 的算力/显存负载不同，需要按负载调整 P:D 配比，最大化 SLO 内的 goodput。
+1. 单卡（RTX 3050 8GB、RTX 4090 D 24GB）上如何验证 PD 与 KV 交接链路；
+2. 双 RTX 4090 D 上，用 vLLM + NIXL（Qwen2.5-7B）与自研 nano-vLLM PD 引擎（Qwen3-0.6B）分别能获得什么结果；
+3. 独立调度/通信线程、双缓冲、手写 CUDA Pack/Unpack 算子与 chunk 调度，分别解决哪些瓶颈；
+4. 在完整流式口径（TTFT、首二间隔、ITL）下，哪些负载能从分离中获益，哪些结论必须保留负面/边界。
 
-## 2. 硬件与软件环境（实测）
+## 2. 代码与核心能力
 
-| 项目 | 配置 |
-|---|---|
-| GPU | NVIDIA GeForce RTX 3050，8192 MiB，sm_86（Ampere），115 W |
-| 驱动 / CUDA | 595.97 / CUDA 13.2（Windows 驱动） |
-| WSL2 | Ubuntu 26.04.1 LTS，gcc 15.2，CUDA Toolkit 13.4（/usr/local/cuda） |
-| CPU / 内存 | i5-12600KF（10C16T）/ 32 GB（WSL 上限 15 GB） |
-| Windows 工具链 | MSVC 14.44、Nsight Compute 2026.3（供 CUDA 算子项目使用） |
-| 磁盘 | WSL 可用约 943 GB |
+- **自研 nano-vLLM PD 引擎**（`nanovllm-pd/pd_engine.py`）
+  - P/D 双进程，显式 GPU 绑定（P=GPU0，D=GPU1），Qwen3-0.6B bf16；
+  - chunk 协议：`Grant / ImportState / range_key`，固定块数（0 / 2 / …），FIFO 与 RR；
+  - 有界 `SlotPool` + generation lease，双槽异步 `Pipeline`，独立 transfer CUDA stream；
+  - D 侧独立 import 通信线程 + scheduler 线程，避免被同步 Decode step 阻塞；
+  - 手写 CUDA Pack/Unpack kernel K0/K1/K3（`kv_ops/`）：16B 向量化、split-CTA、尾页清零；
+  - 事件日志、真实 CUDA Event 计时、正确性/长输出/取消/超时/并发回归测试。
+- **自研 vLLM KV Connector**（`vllm-lab/pinned_tcp_connector.py`、`pinned_transfer.py`）
+  - 实现 `KVConnectorBase_V1`，block 对齐前缀 key、Pinned host buffer 池、loopback TCP；
+  - W3 以 Qwen3-0.6B 验证：10 个长度（32/63/64/65/100/128/1000/1024/4095/4096）逐 token 与单实例 greedy 一致；4096 输入实际跨卡加载 4032 tokens / 462,422,016 B；chunked prefill key 不匹配时安全回退本地重算。
+  - 该 connector 只做了 Qwen3-0.6B 正确性验证，不参与 Qwen2.5-7B 服务排名。
+- **服务对照**（`cloud/`）
+  - Qwen2.5-7B-Instruct + vLLM 0.34：双副本（2×VLLM）vs NIXL 1P1D（P=GPU0，D=GPU1，NIXL pull）；
+  - 固定到达轨迹、统一 max_inflight/warmup/超时与 SLO，归档 config/metrics/requests。
+- **指标与固定轨迹**（`bench/`）
+  - `bench/pd_metrics.py`：stream-v2 口径（TTFT 从计划到达起算，TTFT≤1000ms，所有相邻间隔含首二间隔≤50ms）；
+  - `bench/pd_trace.py`：S/L/M/B/P/P_unique 固定到达轨迹与 SHA-256、least-inflight 分发。
 
-## 3. 能力边界（明确不可行的部分）
+## 3. 关键结果摘要
 
-| 参考项目要点 | 本地 3050 能否验证 | 处理方式 |
-|---|---|---|
-| 跨卡 PD 分离、KV 网络传输 | 否，需要 ≥2 张 GPU | 云端 4×4090 补充实验（W8） |
-| NIXL / UCX / RDMA 路径 | 否，无 RDMA、双实例同卡 | 只做单卡双实例 + 自研 TCP 中转 |
-| FP8 KV Cache | 否，vLLM 要求 sm_89+，3050 为 sm_86 | 不做；可延伸研究 INT8 KV |
-| 7B+ 大模型、高并发 goodput | 否，8 GB 显存最多 1.5B | 只用 Qwen3-0.6B / Qwen2.5-1.5B |
-| Prefill 阻塞 decode、chunked prefill | 是 | 核心实验之一 |
-| 前缀复用、P/D 配比调度 | 是（单卡双实例） | 核心实验之一 |
+完整表格、方法、复算修正与限制见 [docs/FINAL-REPORT.md](docs/FINAL-REPORT.md)。以下为结项阶段（2026-12-23）的精选结果。
 
-所有性能结论统一用「同卡 baseline 的相对提升」表述，不与 4090 的绝对值做对比。
+### 3.1 单卡阶段（3050 / 4090 D，Qwen3-0.6B）
 
-## 4. 技术路线
+- **W2 磁盘 connector → W3 pinned+TCP connector**：4096 prompt 的 PD 额外开销从 W2 约 +340 ms 降到 W3 约 +75 ms（3050）；单卡 4090 D 上 W2 +2199 ms → W3 +476 ms（约 4.6×）；均 7/7 逐 token 一致。
+- **chunked prefill**：3050 上 chunk 512 使 ITL p99.9 从 279.4 ms 降到 70.0 ms（-75%），TTFT p50 +70 ms；单卡 4090 D 上同方向（-63% / TTFT +27%）。
+- **自研 nano-vLLM 引擎**：W5 正确性 3/3；P:D=1:1 时 goodput 1.85 req/s；P/D 前缀复用、chunked prefill 全部通过。
+- 注：单卡 P/D 共享同一张 GPU，仍存在算力争用，主要用于机制与正确性验证。
 
-分三个阶段推进，每阶段都产出可复跑的数据：
+### 3.2 双卡 4090 D 服务对照（Qwen2.5-7B，混合 M，60 请求/seed/load，seeds 11/23/47）
 
-1. **vLLM 同卡双实例（vllm-lab）**：在同一张 GPU 上启动 prefill / decode 两个 vLLM 实例，使用官方 `ExampleConnector`（共享存储中转）打通 PD 流程，验证正确性，建立 baseline。
-2. **自研 KV 中转 connector（vllm-lab）**：参考 `example_connector` 实现自定义 connector，将 paged KV block 经 pinned memory + TCP 直接传输，替代磁盘中转，量化中转时延与有效带宽（对应参考项目「无 P2P 经锁页内存中转 KV」）。
-3. **自研 PD 引擎（nanovllm-pd）**：基于 nano-vllm（约 1200 行，作者在 RTX 4070 Laptop 8 GB 上验证过 Qwen3-0.6B）二次开发，加入 chunked prefill、P/D 双进程、KV 跨进程注入、decode 侧前缀复用与 P/D 配比调度。
+> 样本因预算限制从计划的 500 缩减为 **60 请求/seed/load**；正式只跑混合负载，burst 只做小样本校准。共享机负载波动已记录。
 
-## 5. 目录结构
+| 负载/系统 | Goodput@SLO 均值 | 完整 SLO 通过/180 | TTFT p50 | 首二间隔 p50 / p95 | 稳态 ITL p50 / p99 均值 |
+|---|---:|---:|---:|---|---:|
+| 双副本 q0.5 | **0.537 req/s** | 172（95.6%） | 40.5 ms | 16.5 / 29.4 ms | 16.8 / 22.4 ms |
+| 双副本 q2 | **1.728 req/s** | 146（81.1%） | 53.8 ms | 18.4 / 29.8 ms | 17.3 / 26.2 ms |
+| NIXL 1P1D q0.5 | **0.030 req/s** | 10（5.6%） | 47.3 ms | 105.9 / 218.5 ms | 18.5 / 22.0 ms |
+| NIXL 1P1D q2 | **0.024 req/s** | 2（1.1%） | 51.6 ms | 114.1 / 237.1 ms | 19.0 / 22.2 ms |
+
+- 两套系统同一 seed/load 的 60 条请求输出 token 全部一致（6/6 组）。
+- NIXL 1P1D 的稳态 ITL p99 更低（约 22 ms），但 P→D 首二间隔（`d_first` p50 约 106–114 ms）超过 50 ms SLO，是完整流式 SLO 失败的主因。
+- 早期 `20261222-closeout` 复算修正：旧口径把 7B 1P1D 记为 91/100 时漏掉了首二间隔；补回后为 0/100，不能再用 91/100 宣称完整 SLO 达标。
+
+### 3.3 受控 nano-vLLM 对照（Qwen3-0.6B，同代码/同 FIFO/双槽，M q2，n=60，seeds 11/23/47）
+
+| 配置 | chunk / backend | Goodput@SLO 均值 | SLO 通过 | 首二 p50 中位 | 稳态 ITL p99 均值 | 冷启动均值（单列） |
+|---|---|---:|---|---:|---:|---:|
+| whole_k1 | 0 / cuda_k1 | **0.415 req/s** | 11/10/16 | 68.7 ms | 32.7 ms | 2249.8 ms |
+| chunk2_k1 | 2 / cuda_k1 | **0.201 req/s** | 6/4/9 | 73.4 ms | 34.8 ms | 2244.4 ms |
+| chunk2_k3 | 2 / cuda(K3) | **0.199 req/s** | 6/6/6 | 66.6 ms | 37.0 ms | 2177.6 ms |
+
+- 本混合负载/当前调度器下，整请求 K1 吞吐约为每次 2 块的 2.1×，首二 p50 更低；
+- K1 与 K3 端到端 Goodput 基本持平（0.201 vs 0.199）：每 chunk CUDA 算子仅几十 us，系统主要耗时是 loopback recv 约 8–9 ms/chunk、H2D 与调度；算子加速未等比例转化为用户体验；
+- 冷启动约 2.2 s 单独记录，不混入正式 trace（正式前有 generate + 4 并发 warmup）。
+
+### 3.4 通信/计算重叠与 GPU 时间线
+
+- Nsight Systems（`docs/figures/performance_step4/fig3_gpu_timeline.png`）：
+  - 原实现在主线程提交 transfer stream，21/21 个 H2D/unpack 都落在 Decode step 之间的 GPU 空隙，kernel 级重叠为 0；
+  - 引入 import 通信线程 + 独立 scheduler 线程 + 双槽后，21 个 chunk 中 H2D 与 compute kernel 有交集 19/21（unpack 2/21），总重叠约 570 us；
+  - 同时保留代价：transfer 窗口内 active Decode step p50 约增加 4 ms（共享 GPU 干扰），见 final report。
+
+## 4. 架构简图
+
+```text
+父进程 PDEngine（调度/计时/评测）
+  ├── P 进程 (GPU0): Qwen3 ModelRunner
+  │     ├── chunked prefill → 首 token
+  │     ├── KV block pack（CUDA K3 / K1）
+  │     ├── pinned host send slots + TCP server
+  │     └── 响应 D 的 Grant：按逻辑块区间打包发布
+  └── D 进程 (GPU1): Qwen3 ModelRunner
+        ├── scheduler 线程: cmd_q / grant / ImportState / ACK
+        ├── import 通信线程: loopback TCP recv → H2D + unpack
+        ├── Pipeline: 双槽 + 独立 transfer stream + CUDA Events
+        └── Decode loop: 全部 KV 块 ACK 后进入生成
+```
+
+更详细的设计、实验记录和修复过程见 `docs/` 与 `docs/FINAL-REPORT.md`。
+
+## 5. 仓库结构
 
 ```text
 cuda-infer-lab/
-├── README.md            # 本文件
+├── nanovllm-pd/              # 自研 Qwen3 PD 引擎、KV transfer 协议/调度、CUDA kv_ops、测试
+├── vllm-lab/                 # vLLM KV connector (PinnedTCPConnector)、W2/W3 实验脚本
+├── bench/                    # 流式指标、固定 trace、绘图与离线分析
+├── cloud/                    # 双卡 vLLM 7B/NIXL 启动、客户端与本地 nixl_patch
+├── tests/                    # CPU 指标/trace/分发测试
 ├── docs/
-│   └── PLAN.md          # 8 周计划、实验设计、验收标准
-├── bench/               # 统一压测框架：负载生成、TTFT/ITL/goodput 统计
-├── vllm-lab/            # 阶段 1-2：vLLM 双实例 + 自研 connector
-│   ├── pd_common.py             # 启停服务、token 级请求、健康检查
-│   ├── w2_correctness.py        # W2 正确性验证（baseline vs P/D）
-│   ├── bench_kv_disk.py         # W2 磁盘 KV 中转微基准
-│   ├── w2_summary.py            # W2 结果汇总
-│   ├── pinned_transfer.py       # W3 pinned + TCP 传输原语
-│   ├── pinned_tcp_connector.py  # W3 自研 KV connector
-│   ├── bench_pinned_tcp.py      # W3 传输微基准
-│   ├── w3_correctness.py        # W3 正确性验证
-│   └── w3_summary.py            # W3 结果汇总
-├── nanovllm-pd/         # 阶段 3：nano-vllm 自研 PD 引擎
-│   ├── nanovllm/        # fork 的 nano-vllm（FlashInfer paged attention）
-│   ├── pd_engine.py     # P/D 双进程 + KV 中转 + 调度
-│   ├── pd_smoke.py      # PD 正确性（vs 单进程）
-│   ├── pd_features.py   # chunked prefill / P 侧 prefix cache
-│   ├── pd_prefix_pd.py  # D 侧前缀复用
-│   ├── pd_bench.py      # 并发压测 / goodput / 配比
-│   └── ref_gen.py       # 单进程参考生成
-├── cloud/               # W8 4×4090 启动与压测脚本
-│   ├── launch_pd.sh     # 2P2D / 1P3D / 3P1D
-│   ├── launch_baseline.sh
-│   ├── pd_client.py     # 参考/正确性/压测
-│   ├── run_experiment.sh# 一键实验
-│   └── README.md
-└── reports/             # 图表、实验记录、技术报告
-    └── core-figs/       # 三张核心图（DoD）与复跑脚本输出
+│   ├── FINAL-REPORT.md       # 最终结项报告（3050/4090 单卡→双卡→review→closeout）
+│   ├── PROJECT-OVERVIEW.md   # 早期总览（含历史口径说明）
+│   ├── TUTORIAL-*.md         # W1–W5 教程
+│   ├── VLLM-UPSTREAM-BUGS.md # 上游 bug 复现笔记
+│   └── figures/              # 最终三张图 + 3050/4090/云端核心图
+├── reports/final/            # 精选结果摘要、Step4 参数清单与图（非完整 199M 原始归档）
+├── Makefile
+└── requirements.txt
 ```
 
-## 6. 指标口径
+> 完整原始实验数据（历史 events/requests/log/nsys/sqlite/snapshot）未放入 Git 仓库；本仓库只保留精选摘要、参数清单、图与可复现脚本。原始数据请向维护者索取或从归档获取。
 
-| 指标 | 定义 | 统计方式 |
-|---|---|---|
-| TTFT | 请求发出到收到第一个 token 的时间 | p50 / p99 |
-| ITL / TPOT | 相邻输出 token 的时间间隔 | p50 / p99 |
-| goodput@SLO | 同时满足 TTFT 与 ITL 约束的请求吞吐（req/s 或 tok/s） | 按 SLO 配置统计 |
-| 中转开销 | 每个 KV block 的传输时延、有效带宽（GB/s） | 单独微基准 + 端到端对照 |
-
-实验固定项：模型与 dtype、`max_model_len`、随机种子、warmup 次数、请求采样方式；每项配置至少重复 3 次取中位数。
-
-## 7. 实验矩阵（初版）
-
-| 维度 | 取值 | 目的 |
-|---|---|---|
-| chunked prefill | 关闭 / 2048 / 4096 / 8192 tokens | 验证 ITL p99 尖峰是否被消除 |
-| prefix caching | 开 / 关 | 量化共享前缀下的显存与 goodput 收益 |
-| PD 部署方式 | 单实例 / 双实例（磁盘中转）/ 双实例（pinned + TCP） | 量化分离收益与中转代价 |
-| P:D 配比 | 1:1 / 1:2 / 2:1 | 找到 SLO 内 goodput 最优点 |
-| 负载 | 输入 128–4096 混合、输出 128–512、泊松到达 | 覆盖长 prefill 与短 decode 场景 |
-| 并发 | 1 / 4 / 8 / 16 | 观察排队与抢占行为 |
-
-## 8. 里程碑
-
-完整时间表与验收标准见 [docs/PLAN.md](docs/PLAN.md)；逐周操作教程见 docs/TUTORIAL-*.md（当前：[TUTORIAL 01：W1 环境搭建与 baseline](docs/TUTORIAL-01-W1-env-and-baseline.md)）。概要如下：
-
-| 周次 | 里程碑 |
-|---|---|
-| W1 | 环境就绪 + baseline 压测 + 复现 ITL p99 尖峰 |
-| W2 | vLLM 同卡双实例 PD 打通 |
-| W3 | 自研 pinned + TCP connector 与中转开销模型 |
-| W4–W5 | nano-vllm 自研 PD 引擎与配比实验 |
-| W6–W7 | CUDA 算子项目（已完成，见 [cuda-ops-lab](../cuda-ops-lab/README.md)） |
-| W8 | 云端 4×4090 验证 + 成文 |
-
-## 9. 快速开始
+## 6. 快速开始
 
 ```bash
-cd ~/zwh/cuda-infer-lab
-source bench/env.sh
+# CPU 侧（无需 GPU）
+python -m pytest -q tests/test_pd_metrics.py tests/test_pd_trace.py tests/test_pd_dispatch.py
 
-# 0) 一条命令复跑全部本地实验（可选，约 30–45 分钟）
-make all
-# 或按阶段：make w1 / w2 / w3 / w5 / figs；make clean 清理 __pycache__
-
-# 1) W1 chunked prefill 消融（自动启停单实例）
-python bench/sweep_chunked.py --input-len 3072 --range-ratio 0.0 \
-  --output-len 128 --num-prompts 50 --request-rate 0.7 \
-  --metric-percentiles 50,99,99.9 --tag chunked-v3
-
-# 2) W2 PD 正确性（baseline vs P/D，自动启停三组服务）
-python vllm-lab/w2_correctness.py --tag w2-correctness \
-  --prompt-lens 32,100,128,1000,1024,4095,4096 --max-tokens 64
-
-# 3) W2 磁盘 KV 中转微基准 + 汇总
-python vllm-lab/bench_kv_disk.py --block-tokens 64 --repeats 20 --fsync \
-  --tag w2-kv-disk-b64
-python vllm-lab/w2_summary.py
-
-# 4) W3 pinned + TCP 传输微基准
-python vllm-lab/bench_pinned_tcp.py --tokens 16,64,256,1024,4032 --repeats 10 \
-  --tag w3-pinned-tcp
-
-# 5) W3 自研 connector 正确性 + 汇总
-python vllm-lab/w3_correctness.py --tag w3-correctness \
-  --prompt-lens 32,100,128,1000,1024,4095,4096 --max-tokens 64
-python vllm-lab/w3_summary.py
-
-# 6) W4–W5 自研 PD 引擎（需要独立环境变量）
-cd nanovllm-pd
-export CUDA_HOME=~/cuda-shim
-export PATH=$PWD/../.venv/bin:$PATH
-export PYTHONPATH=$PWD
-export HF_HUB_OFFLINE=1
-python ref_gen.py --batch-tokens 4096 --block-size 64 --out /tmp/ref64.json
-python pd_smoke.py          # PD vs 单进程逐 token 一致
-python pd_features.py       # chunked prefill + P 侧 prefix cache
-python pd_prefix_pd.py      # D 侧前缀复用
-python pd_bench.py --tag w5-chunk-512 --qps 3 --num-requests 24 \
-  --input-min 128 --input-max 512 --output-len 24 --max-inflight 8 \
-  --p-seqs 8 --d-seqs 8 --p-batch-tokens 512
+# GPU 侧（需要 2 张 CUDA GPU + 本地 Qwen3-0.6B 权重）
+export MODEL_PATH="$HOME/models/Qwen3-0.6B"
+export CUDA_HOME=/usr/local/cuda-13.0   # 或本机 CUDA toolkit / shim
+export PYTHONPATH="$PWD:$PWD/nanovllm-pd:$PWD/vllm-lab"
+python -m pytest -q nanovllm-pd/tests/test_kv_slot_mapping.py nanovllm-pd/tests/test_import_events.py
 ```
 
-环境与 baseline 的完整步骤见 [docs/TUTORIAL-01](docs/TUTORIAL-01-W1-env-and-baseline.md)，
-W2 结果与两个官方 connector 已知 bug 见 [reports/W2/w2-summary.md](reports/W2/w2-summary.md)，
-W3 自研 connector 与端到端开销见 [reports/W3/w3-summary.md](reports/W3/w3-summary.md)，
-W4–W5 PD 引擎（chunked prefill、前缀复用、goodput/配比）见
-[reports/W5/w5-summary.md](reports/W5/w5-summary.md)。
+- 自研 PD 引擎示例：`nanovllm-pd/exp_v2_pipeline.py`、`nanovllm-pd/exp_chunk_v1.py`
+- W3 connector 正确性：`vllm-lab/w3_correctness.py`（需要 vLLM 0.34 与 Qwen3-0.6B）
+- 7B 服务对照：`cloud/launch_pd.sh` + `cloud/pd_client.py`
+- 结项性能复现入口：`reports/final/performance_step4/reproduce.sh`
 
-## 10. 进展
+> 注意：仓库中部分教程/实验脚本保留历史路径或调用方式，运行前请按本机 `MODEL_PATH`、CUDA_HOME 和 GPU 编号调整；不要提交 `.venv`、模型权重、`vllm-lab/kv-storage`、日志或 nsys/sqlite 原始文件（见 `.gitignore`）。
 
-- [x] W1 环境（uv + Python 3.12 + vLLM 0.34.0，CUDA 校验通过）
-- [x] W1 首轮 baseline（100 请求，TTFT P99 774 ms，ITL P99 104 ms）
-- [x] W1 chunked prefill 消融（ITL p99.9 279→70 ms，TTFT p50 +70 ms）
-- [x] W2 vLLM 同卡双实例 PD（7/7 用例 greedy 输出与单实例逐 token 一致；
-      磁盘中转单 block 时延与已知限制见 `reports/W2/`）
-- [x] W3 自研 connector（pinned + TCP；4096 prompt 稳态增量 75 ms，
-      对比磁盘方案 340 ms，见 `reports/W3/`）
-- [x] W4–W5 nano-vllm PD 引擎（双进程 + FlashInfer + pinned/TCP KV 中转；
-      chunked prefill、P/D 前缀复用、goodput 与配比数据见 `reports/W5/`）
-- [x] W6–W7 CUDA 算子项目（五级 GEMM + NCU；[技术报告](../cuda-ops-lab/docs/REPORT.md) ·
-      [面试材料](../cuda-ops-lab/docs/INTERVIEW-PREP.md)）
-- [ ] W8 云端 4 卡验证与报告（步骤见 [docs/CLOUD-4X4090-PLAN.md](docs/CLOUD-4X4090-PLAN.md)）
+## 7. 已知限制（诚实边界）
 
-## 11. 文档索引
+- 正式服务性能样本为 **60 请求/seed/load**（非 500），正式仅混合负载；共享服务器负载波动，尾延迟有长尾；
+- 只有 2×RTX 4090 D 的 1P1D，没有 4 卡 2P2D/1P3D/3P1D 配比；
+- 无 RDMA/NVLink（4090 无 P2P，走 host staging/PCIe）；未做共享内存新后端、FP8 KV、V3 在线自适应、GEMM；
+- 自研 PD 引擎仅支持 Qwen3 系实验模型（Qwen3-0.6B），7B 仅用于 vLLM/NIXL 外部服务线；
+- NIXL block-boundary 修复为项目内 monkeypatch（`cloud/nixl_patch/sitecustomize.py`），不是上游已合并 PR；
+- 早期早期文档/面试材料中的 7B 91/100 旧 SLO 口径已由 `docs/FINAL-REPORT.md` 复算修正为 0/100。
 
-- [项目总览](docs/PROJECT-OVERVIEW.md)：目标、三阶段架构、全部实测数据与工程发现
-- [从 0 复现（本地 3050）](docs/REPRODUCE-LOCAL-3050.md)：Windows/WSL、环境、
-  W1–W5 每一步命令与验收
-- [从零学习路径](docs/LEARNING-PATH.md)：先修知识、逐周实验、调试实验室与自测题
-- [简历与面试材料](docs/INTERVIEW-PREP.md)：简历 bullet、60 秒/3 分钟自述、Q&A 与数字速记
-- 分阶段教程：
-  [TUTORIAL 01：W1 环境与 baseline](docs/TUTORIAL-01-W1-env-and-baseline.md) ·
-  [02：W2 双实例](docs/TUTORIAL-02-W2-vllm-dual-instance.md) ·
-  [03：W3 pinned+TCP connector](docs/TUTORIAL-03-W3-pinned-tcp-connector.md) ·
-  [04：W4–W5 PD 引擎](docs/TUTORIAL-04-W4W5-nano-vllm-pd-engine.md)
-- [W8 云端 4×4090 执行方案](docs/CLOUD-4X4090-PLAN.md) ·
-  [云端可直接运行的脚本](cloud/README.md)
-- [W8 云端 2×4090 先行方案](docs/CLOUD-2X4090-PLAN.md)：1P1D、正确性、
-  QPS/长度扫描、chunk/NIXL 对比
-- [W8 双卡 4090 从 0 跑通手册](docs/CLOUD-2X4090-RUNBOOK.md)：环境、模型、
-  baseline、1P1D、数据落盘
-- 算子项目：[技术报告](../cuda-ops-lab/docs/REPORT.md) ·
-  [面试材料](../cuda-ops-lab/docs/INTERVIEW-PREP.md) ·
-  [核心图注](../cuda-ops-lab/reports/figures/README.md)
-- [三张核心图](reports/core-figs/README.md)：chunk 权衡、goodput-配比、KV 中转分解
-  （复跑：`.venv/bin/python bench/plot_core_figures.py`）
-- [8 周计划与验收标准](docs/PLAN.md)
-- W2/W3/W5 结果：[reports/W2/w2-summary.md](reports/W2/w2-summary.md)、
-  [reports/W3/w3-summary.md](reports/W3/w3-summary.md)、
-  [reports/W5/w5-summary.md](reports/W5/w5-summary.md)
-- [vLLM 上游两个 connector bug：复现、根因与上游状态](docs/VLLM-UPSTREAM-BUGS.md)
-  （issue #70559 / PR #53314、#65663；简历口径与“不要写什么”）
+## 8. 文档入口
 
-## 12. 参考资料
+- [最终结项报告（推荐先读）](docs/FINAL-REPORT.md)
+- [结项执行索引](docs/closeout-index.md)
+- [3050 环境复现](docs/REPRODUCE-LOCAL-3050.md)
+- [W1 教程](docs/TUTORIAL-01-W1-env-and-baseline.md) · [W2 教程](docs/TUTORIAL-02-W2-vllm-dual-instance.md) · [W3 教程](docs/TUTORIAL-03-W3-pinned-tcp-connector.md) · [W4/W5 教程](docs/TUTORIAL-04-W4W5-nano-vllm-pd-engine.md)
+- [上游 bug 调研笔记](docs/VLLM-UPSTREAM-BUGS.md)
+- [Step 4 精选结果与参数](reports/final/performance_step4/README.md)
 
-- vLLM Disaggregated Prefilling：<https://docs.vllm.ai/en/latest/features/disagg_prefill.html>
-- vLLM 官方示例：`examples/disaggregated/example_connector/`
-- nano-vllm：<https://github.com/GeeeekExplorer/nano-vllm>
-- Mini-SGLang（对照实现）：<https://github.com/sgl-project/mini-sglang>
+## 9. 许可与致谢
 
-## 13. DoD 对照与收尾（2026-12-09）
-
-| DoD | 状态 |
-|---|---|
-| 3050 上一条命令复跑全部实验 | ✅ `make all`（约 30–45 分钟）；也可 `make w1/w2/w3/w5/figs` |
-| 三张核心图 | ✅ `reports/core-figs/`（chunk 权衡、goodput-配比、KV 中转分解） |
-| 至少 1 组云端数据 | ⬜ W8：2×4090 1P1D 先行；4×4090 待资源 |
-| 技术报告 + 简历 bullet | ✅ `docs/PROJECT-OVERVIEW.md`、`docs/INTERVIEW-PREP.md`；算子项目见 `../cuda-ops-lab/docs/`；云端数字待填 |
-
-本地收尾结论：
-
-- W1–W5 的代码、数据、报告、图表齐全，关键结论可复跑；
-- 已知未完成：W8 云端验证（2×4090 可先跑 1P1D；4×4090 需资源）；W6–W7 已在
-  `../cuda-ops-lab/` 完成；
-- 复跑前确保端口 8000/8100/8200 空闲；首次运行的 JIT/模型加载缓存已就绪；
-- 本地部分不依赖 git；云端脚本与 `cloud/README.md` 独立可用。
+- `nanovllm-pd/LICENSE` 保留 nano-vLLM 上游 MIT License（Copyright (c) 2025 Xingkai Yu）。
+- 本项目在 nano-vLLM 模型执行框架、vLLM `KVConnector` 接口和 NIXL 之上做了 PD 传输/调度/评测与实验；详细第三方说明见 `THIRD_PARTY_NOTICES.md`。
+- 根目录 LICENSE 尚未指定；公开发布前请选择并补充项目许可证。

@@ -1,0 +1,157 @@
+{
+  "date": "2026-12-23",
+  "gpu_pair": {
+    "P_gpu0": "GPU-d8bd1cad-9b8b-d2ae-edbe-398c7b858ae5",
+    "D_gpu1": "GPU-b44e8b04-f58a-d861-03ed-7a944c97145c",
+    "driver": "595.84"
+  },
+  "models": {
+    "nano_vllm": "$HOME/models/Qwen3-0.6B",
+    "vllm_service": "$HOME/models/Qwen2.5-7B-Instruct",
+    "dtype": {
+      "nano_vllm": "bfloat16 (qwen3-0.6b)",
+      "vllm_service": "bfloat16 (qwen2.5-7b)"
+    }
+  },
+  "source_sha256": {
+    "nanovllm-pd/pd_engine.py": "53571e933dd76f418c2925442228f605daf9924b84b25a527f00da0fee972e3f",
+    "nanovllm-pd/kv_transfer/pipeline.py": "e4df2ac4737d6c127b700c2d08b382a6019e3ad095db9a2e6cb220cc1c7ef2b3",
+    "nanovllm-pd/kv_transfer/pool.py": "d9f601e038274643f59421e9a5124858c4980e74ab9b13e66beca00ab1523420",
+    "nanovllm-pd/kv_transfer/protocol.py": "bf6fefc71b51e1ef7dede50c68f953f23e1012209d71fdd532d93da58c4b0a7b",
+    "nanovllm-pd/kv_transfer/policy.py": "753b7cb16979f0f13d6d098b5ba7d5d795fc0f98e055acba936cd016094b2ac4",
+    "nanovllm-pd/kv_ops/csrc/kv_move.cu": "2d6a1ce29131aee536f2c7c1c77a8d1cbfed929f5de78617becffc19afe87a47",
+    "nanovllm-pd/kv_ops/csrc/bindings.cpp": "1a01f44a909fe8ae1eeb455d777b361a96b38eb0e2f22a6f705bb30f8753e4fe",
+    "nanovllm-pd/nanovllm/engine/model_runner.py": "9da64bd33e8b7fcdf355573040a01d62b5396f01d2cfcab238f23d346ae20f4b",
+    "nanovllm-pd/nanovllm/engine/sequence.py": "cdadaedd2257591cc923a304c00a4276ca02b221b844b611dd967587dc56a40e",
+    "nanovllm-pd/exp_v2_pipeline.py": "30bc77e6d729014602cdcb339e0da13434bcb4c9f5fd40df58743c69b1534d83",
+    "nanovllm-pd/exp_chunk_v1.py": "edef6ae7a739f7b214358af97dc5ec2dfbdb7010f8812cf8854bb11f3763aa80",
+    "vllm-lab/pd_common.py": "ccbc7e3cf07c14f7f02b0303c7a059dde397545f52a48bd0020dc3715f0e7e3d",
+    "vllm-lab/w3_correctness.py": "9db5be2c74b1da2c4019c512e7b9cd88c97ffad1afc55f42768f048ea809b714",
+    "vllm-lab/pinned_tcp_connector.py": "9df78c9f9e4e56a8479f8cdb0007e4fe52f38cc78f669f72965de6cb492e108f",
+    "cloud/pd_client.py": "778dd76fbc072d85360111b51dcf2a3eccac1167da5b7b5c8876661964b56959",
+    "cloud/launch_pd.sh": "0f2455b0a33fde685da36a268ce02dc45fe5e9b75c444e069c63ee9ea0c5c7e6",
+    "cloud/nixl_patch/sitecustomize.py": "669cae966477f4d3dc2fc93fa64816915d22a5c068a3d621674c479012f5ddbf",
+    "bench/pd_trace.py": "e079eac8c66eb0eabd6cf6832030950a467e3826827280f5975eade130ce36db",
+    "bench/pd_metrics.py": "13fd390f65dd44a0ad86d10728939dfdd3812092c9ddeec1763752a5fa5560ea"
+  },
+  "step4_scripts_sha256": {
+    "analyze_calib.py": "eda48297df50e323fce3c059c4f4adea55d4810bac158c45e01f729b3317ba5d",
+    "analyze_step4.py": "f601e8d8876e1237d481ba6904514067d812e906c6c290aae58bdeecef673a71",
+    "make_figures.py": "d1de3653f03739dac6aa887b008543c30e3fc9639868ef080404774be0191c95",
+    "make_manifest.py": "cdcaabe99f18d33d9078fad2d493f0ac1a959aad846725791faab80ec2c32dcb",
+    "run_nano_controlled.py": "66aac4181261e3f47142151b67049f90045c6021d5952f8aab002a93a5b8691e",
+    "prepare_calibration_traces.sh": "0c0e7446f8e84c478121d1324185ed1ed1f2fa4947b529c3d0c5936e91f7ab29",
+    "prepare_formal_traces.sh": "6c83b6e23c7f919deb42ef3cce15a3fa2cf2c25593edf0decff555da0066012c",
+    "run_7b_suite.sh": "6061cbc8e0f2fe8be58c589f63171370cafa6741f764d4b9b51d9c0ed0d21d63",
+    "run_nano_controlled.sh": "0342e1b19027898dec3ff9047faf834bff176e3485f31e5de75bb36d51265dda",
+    "run_nano_more.sh": "783299c0ad23837883465fd17f3b2acc978247018b599c2a322da0e481363fc3"
+  },
+  "traces": {
+    "traces/calibration/B-s11-n20-q0.5.jsonl": "8736947ab6ac05c6ff9c4e6745991b00a32d52896e1da1aa1d2b4b5bb2207c79",
+    "traces/calibration/B-s11-n20-q1.jsonl": "80e265c96a95564444c5c38df744b34ff3e00724d36062f975941bc2941f4fdf",
+    "traces/calibration/B-s11-n20-q2.jsonl": "035a0d27777f69751a1a5867208619b5718887e4a5e34b44f506a76a07ea3dc2",
+    "traces/calibration/M-s11-n20-q0.5.jsonl": "b39b1cc11e1d659354baefd56c4dff8e02f8e2e0a59daca71bf8dffd850d668e",
+    "traces/calibration/M-s11-n20-q1.jsonl": "fbbc69f1e96f24d24a18f028a4ff383e2bb6ae510b34df1a516ec7f213082b4d",
+    "traces/calibration/M-s11-n20-q2.jsonl": "11146144cf7dea7cb311c710e23ea1162d7b2475f7b347a0a9414b56695fa0a4",
+    "traces/formal/M-s11-n60-q0.5.jsonl": "869b4c06c311731094c7f5393595413326a2faea09e896cebcc1149fccd54776",
+    "traces/formal/M-s11-n60-q2.jsonl": "5d14a34c4f9b6670bf8408e0056d73eb40bbfbe246269fc2ae4c0358fddcd195",
+    "traces/formal/M-s23-n60-q0.5.jsonl": "e69a4ecb873a1f1ad3685c5dd495811b4d924a42de495edb4e858bcaa6e1228c",
+    "traces/formal/M-s23-n60-q2.jsonl": "61cc14fc8d0fb359a2ffe71d66c1d778748f4de243b7d9e1cea613bd058d8db4",
+    "traces/formal/M-s47-n60-q0.5.jsonl": "eb831bf122214df53e47cd01b02365da68d47643473f1a1c272e6b81487264e8",
+    "traces/formal/M-s47-n60-q2.jsonl": "b0f1dbfbc55ab42086829f92e716393e0801f9969d992332ca5b3c5d67f6a44d"
+  },
+  "experiment_parameters": {
+    "nano_vllm": {
+      "model": "Qwen3-0.6B",
+      "block_size": 64,
+      "max_model_len": 4096,
+      "p_blocks": 128,
+      "d_blocks": 128,
+      "p_batch_tokens": 4096,
+      "strict_greedy": true,
+      "policy": "fifo",
+      "slots": 2,
+      "configs": {
+        "whole_k1": {
+          "chunk_blocks": 0,
+          "backend": "cuda_k1"
+        },
+        "chunk2_k1": {
+          "chunk_blocks": 2,
+          "backend": "cuda_k1"
+        },
+        "chunk2_k3": {
+          "chunk_blocks": 2,
+          "backend": "cuda"
+        }
+      },
+      "trace": "mixed M qps=2, 60 requests, seeds 11/23/47",
+      "max_inflight": 8,
+      "request_timeout_s": 60,
+      "slo_ttft_ms": 1000,
+      "slo_itl_ms": 50,
+      "warmup": "cold-start generate(128,4) separately recorded; then 1 generate + 4 concurrent warmup requests before trace",
+      "cold_start_included_in_trace_metrics": false
+    },
+    "vllm_7b_service": {
+      "model": "Qwen2.5-7B-Instruct",
+      "dtype": "bfloat16",
+      "enforce_eager": true,
+      "max_model_len": 8192,
+      "max_num_seqs": 64,
+      "gpu_util": 0.85,
+      "token_only": true,
+      "deployments": {
+        "double_replica": "vLLM :8000 GPU0 + :8001 GPU1",
+        "nixl_1p1d": "vLLM P :8100 GPU0 + D :8200 GPU1, NixlConnector pull + local nixl_patch"
+      },
+      "calibration": {
+        "workloads": [
+          "M",
+          "B"
+        ],
+        "qps": [
+          0.5,
+          1,
+          2
+        ],
+        "seed": 11,
+        "requests": 20,
+        "max_inflight": 8,
+        "warmup": 4
+      },
+      "formal": {
+        "workload": "M only (budget-limited; burst only calibrated)",
+        "qps": [
+          0.5,
+          2.0
+        ],
+        "seeds": [
+          11,
+          23,
+          47
+        ],
+        "requests_per_seed_per_load": 60,
+        "note": "reduced from planned 500 requests/seed/load due time budget; explicit actual sample size = 60",
+        "max_inflight": 8,
+        "warmup": 4,
+        "request_timeout_s": 60,
+        "slo_ttft_ms": 1000,
+        "slo_itl_ms": 50,
+        "run_order": [
+          "replica q2 (seeds 11,23,47)",
+          "pd q2 (seeds 11,23,47)",
+          "replica q0.5 (seeds 11,23,47)",
+          "pd q0.5 (seeds 11,23,47)"
+        ]
+      }
+    }
+  },
+  "notes": [
+    "Formal service sample size is 60 requests/seed/load, not 500; budget-limited per closeout allowance; only mixed workload retained formally.",
+    "Shared server load varied; see suite logs; all runs completed with 0 errors/timeouts and 0 SSE coalescing.",
+    "Qwen2.5-7B double replica vs NIXL 1P1D use same trace SHA per seed/load and same concurrency/warmup/SLO; single-card baseline not included in ranking.",
+    "Qwen3-0.6B self connector W3 correctness belongs to Step 3 and is not part of 7B ranking.",
+    "K3 microbenchmark speedup is from Step 3/operator archive; controlled nano-vLLM trace here shows chunk vs whole and K1 vs K3 system-level behavior."
+  ]
+}

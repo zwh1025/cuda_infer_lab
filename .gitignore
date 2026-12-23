@@ -1,0 +1,59 @@
+# Python / runtime
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Models and data storage
+/models/
+vllm-lab/kv-storage/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+
+# Build artifacts
+build/
+dist/
+nanovllm-pd/kv_ops/_build/
+*.so
+*.o
+
+# Runtime / cloud artifacts
+cloud/logs/
+cloud/run/
+cloud/reports/
+*.log
+*.jsonl
+*.sqlite
+*.nsys-rep
+*.qdstrm
+*.qdrep
+
+# Local raw research archive (not part of public repo)
+reports/dual-4090-a/20261221-*
+reports/dual-4090-a/20261222-*
+reports/dual-4090-a/20261223-closeout/01-freeze/
+reports/dual-4090-a/20261223-closeout/02-correctness/
+reports/dual-4090-a/20261223-closeout/03-vllm-evidence/
+reports/dual-4090-a/20261223-closeout/04-performance/
+reports/W1/
+reports/W2/
+reports/W3/
+reports/W5/
+reports/cloud-*/
+code_snapshot.tar.gz
+
+# Local secrets / temp
+askpass.sh
+runtime.env
+.env
+*.pem
+*.key
